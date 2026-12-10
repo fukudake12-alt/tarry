@@ -2663,8 +2663,8 @@ function fixLineNoDashMisread(t) {
 }
 function extractPipeAndGasketClass(lineNo) {
   // LINE No.欄に2行以上ある図面（例：「150A-W1CL(F)-1A/2」「80A-W1CL(F)-1A/2」）は、空白でつながって
-  // 「1A/2 80A」のようにクラスの後ろに次の行のサイズが混ざるため、先頭の1行だけを使う
-  const s = fixLineNoDashMisread(String(lineNo || '').trim()).split(/[\s\u3000]+(?=\d{1,4}\s*A\s*-)/i)[0];
+  // 「1A/2 80A」のようにクラスの後ろに次の行のサイズが混ざるため、先頭の1行だけを使う（1行に「,」区切りで2本書かれている場合も同じ）
+  const s = fixLineNoDashMisread(String(lineNo || '').trim()).split(/(?:[\s\u3000]*[,，、][\s\u3000]*|[\s\u3000]+)(?=\d{1,4}\s*A\s*-)/i)[0];
   if (!s) return { pipeClass: '', gasketClass: '', insulationSpec: '' };
   const segments = s.split('-');
   // v134：「排水-100A-8/1」（流体名-サイズ-クラス）は先頭2区間を入れ替え、標準の並びに揃える。
@@ -2974,7 +2974,7 @@ function detectLayout(segs, items, sx, sy){
       // BLIND FLANGE単独の枠は分けない（枠の中央の行の線で割ると、上の行が「その他」になる）
       const k = borders.findIndex((b, i) => i + 1 < borders.length && icy >= b && icy < borders[i + 1]);
       if(k >= 0){
-        const fl = NFKC(items.filter(o => o.cx - dx < TPL.colSize[0] - 2 && o.cy - dy >= borders[k] && o.cy - dy < borders[k + 1]).map(o => o.text).join(' ')).toUpperCase();
+        const fl = NFKC(items.filter(o => o.cx - dx < TPL.colSize[0] - 2 && o.cx - dx >= TPL.colSize[0] - 90 && o.cy - dy >= borders[k] && o.cy - dy < borders[k + 1]).map(o => o.text).join(' ')).toUpperCase();
         if(!/GASKET|ガスケット/.test(fl) && (fl.match(/FLANGE|フランジ/g) || []).length < 2) continue;
       }
       const up = rowYs.filter(y => y <= icy - 2 && y > borders[0]);
@@ -2985,13 +2985,13 @@ function detectLayout(segs, items, sx, sy){
   }
   const cats = [], boltNames = [];
   for(let i = 0; i < borders.length - 1; i++){
-    const lab = NFKC(items.filter(it => it.cx - dx < TPL.colSize[0] - 2 && it.cy - dy >= borders[i] && it.cy - dy < borders[i + 1]).sort((a, b) => a.cy - b.cy).map(it => it.text).join(' ')).toUpperCase();
+    const lab = NFKC(items.filter(it => it.cx - dx < TPL.colSize[0] - 2 && it.cx - dx >= TPL.colSize[0] - 90 && it.cy - dy >= borders[i] && it.cy - dy < borders[i + 1]).sort((a, b) => a.cy - b.cy).map(it => it.text).join(' ')).toUpperCase();
     let c = 'OTHER', bn = '';
     if(/PIPE/.test(lab)) c = 'PIPE';
     else if(/ELBOW/.test(lab)) c = 'ELBOW';
     else if(/\bTEE\b|^TEE/.test(lab)) c = 'TEE';
     else if(/REDUCER|CON\.|ECC\./.test(lab)) c = 'REDUCER';
-    else if(/BLIND|ブラインド/.test(lab)) c = 'BLIND';   // 「BLIND FLANGE」の枠はフランジと分ける
+    else if(/BLIND|ブラインド|(?<![A-Z])B\s*[・･.]\s*FLANGE/.test(lab)) c = 'BLIND';   // 「BLIND FLANGE」の枠はフランジと分ける
     else if(/FLANGE/.test(lab)) c = 'FLANGE';
     else if(/GASKET/.test(lab)) c = 'GASKET';
     else if(/STUD/.test(lab)){ c = 'BOLT'; bn = 'STUD BOLT&NUT'; }
@@ -3311,12 +3311,19 @@ function buildRows(items){
     for(const r of rows){ const d = Math.abs(r.cy - u.cy); if(d < bd){ bd = d; best = r; } }
     if(best) best.units.push(u);
   }
+  /* ELBOW枠に「90°ショート」などの段がある図面は、行の高さ（90°／45°の2分割）ではなく、行に一番近いITEM欄の表示で品目を決める */
+  const elbowLabels = items.filter(it => it.cx >= TPL.colSize[0] - 70 && it.cx < TPL.colSize[0] && TPL.cats[bandOf(it.cy)] === 'ELBOW')
+    .map(it => { const m = /^(90|45)[°゜º˚]?(.*)$/.exec(NFKC(it.text).replace(/\s+/g, '')); return m ? { cy: it.cy, deg: m[1], short: /ショ.?ト/.test(m[2]) } : null; }).filter(Boolean);
+  const hasShortElbow = elbowLabels.some(l => l.short);
   const out = [];
   for(const r of rows){
     const col = rg => r.items.filter(it => inRange(it.cx, rg)).sort((a, b) => a.cx - b.cx).map(it => it.text).join(' ');
     // サイズ：「80Ax40」「A」のように途中で切れて読まれても、空白を除いて1つにつなぐ
-    const size = tidy(col(TPL.colSize)).replace(/%%[cC]/g, 'φ').replace(/\s+/g, '');
+    let size = tidy(col(TPL.colSize)).replace(/%%[cC]/g, 'φ').replace(/\s+/g, '');
     let desc = tidy(col(TPL.colDesc)); let qtyRaw = tidy(col(TPL.colQty));
+    // 「150ASGP」「150AFSGP」のように材質の文字がサイズとつながって読まれたときは、材質を仕様欄の側へ移す
+    { const ms = /^(\d+A(?:[×xX]\d+A)?)((?:F?SGP|STPG|STPT|STS|SUS|SS400|S25C|PT3|PT4).*)$/i.exec(size);
+      if(ms){ size = ms[1]; desc = (ms[2] + ' ' + desc).trim(); } }
     qtyRaw = qtyRaw.replace(/(?<=[0-9.])\s+(?=[0-9.])/g, '');   // 数量の数字の間の空白を詰める（「2 4」→「24」）
     // 材質：枠線にかかって切れた文字や、O（オー）と0（ゼロ）の取り違えを直す
     desc = desc.replace(/(SUSF3) (04|16)(L?)(?![0-9A-Za-z])/g, '$1$2$3').replace(/\bS0(?=[A-Z]\.[A-Z]{2}\b)/g, 'SO').replace(/\bS4 5C\b/g, 'S45C')
@@ -3326,12 +3333,31 @@ function buildRows(items){
     { const mq = /^([0-9.,]+)\s*([A-Za-z]{1,4})$/.exec(NFKC(qtyRaw)); if(mq){ qtyRaw = mq[1]; unitFromQty = mq[2]; } }
     // 仕様欄が空で、品目名が表の左端（ITEM欄）にだけ書かれた行（Cu.TUBE・ストレートユニオンなど）は、その名前を仕様として使う
     let itemName = ''; { const cb0 = catOf(r.cy, ''); if(cb0 === 'OTHER' || cb0 === 'UNKNOWN'){ itemName = tidy(items.filter(it => it.src !== 'gly' && it.cx >= TPL.colSize[0] - 80 && it.cx < TPL.colSize[0] && Math.abs(it.cy - r.cy) <= 6).sort((a, b) => a.cx - b.cx).map(it => it.text).join(' ').replace(/[※＊*]+/g, ' ')); } }
+    // 品目名が枠の中央に1つだけ書かれている枠（LGなど）は、行の高さがずれていても、枠内の行すべてにその品目名を付ける
+    if(!itemName && (size || qtyRaw)){
+      const i = bandOf(r.cy), cb = catOf(r.cy, '');
+      if(i >= 0 && (cb === 'OTHER' || cb === 'UNKNOWN')){
+        const ls = items.filter(it => it.src !== 'gly' && it.cx >= TPL.colSize[0] - 80 && it.cx < TPL.colSize[0] && it.cy >= TPL.borders[i] && it.cy < TPL.borders[i + 1]);
+        if(ls.length && ls.every(it => Math.abs(it.cy - ls[0].cy) <= 4)) itemName = tidy(ls.sort((a, b) => a.cx - b.cx).map(it => it.text).join(' ').replace(/[※＊*]+/g, ' '));
+      }
+    }
     const unitRaw = tidy(r.units.map(u => u.text).join('')) || unitFromQty;
     if(!size && !desc && !qtyRaw && !itemName) continue;
     // 改訂マーク（◇の中の数字）が材料表の行として読まれたもの：サイズも数量も品目名も無く、仕様欄に1〜2桁の数字だけ → 行として扱わない
     if(!size && !qtyRaw && !itemName && /^[◇◆◊△▲▽]?[0-9]{1,2}$/.test(NFKC(desc).replace(/\s+/g, ''))) continue;
+    // 加工内容だけの2段目「（BOSS内径に合せ穴あけ加工）」は、すぐ上の行の仕様欄の続きとしてまとめる
+    { const prev = out[out.length - 1];
+      if(prev && !size && !qtyRaw && /^\(.*加工\)$/.test(NFKC(desc).trim()) && r.cy - prev.y <= 18){ prev.desc = (prev.desc + ' ' + desc).trim(); continue; } }
     let cat = catOf(r.cy, desc);
     if(cat === 'OTHER' || cat === 'UNKNOWN'){ const a = autoCat(itemName + ' ' + size + ' ' + desc); if(a) cat = a; }
+    let elbowName = '';
+    if(hasShortElbow && TPL.cats[bandOf(r.cy)] === 'ELBOW'){
+      const l = elbowLabels.reduce((a, b) => Math.abs(b.cy - r.cy) < Math.abs(a.cy - r.cy) ? b : a);
+      cat = 'ELBOW' + l.deg;
+      if(l.short) elbowName = l.deg + '°ショート';
+    }
+    // ITEM欄がカタカナの「ボス」「プラグ」は BOSS・PLUG にする（ダイヤインチの係数を英語表記の図面と同じにする）
+    { const jp = NFKC(itemName).replace(/\s+/g, ''); if(jp === 'ボス') cat = 'BOSS'; else if(jp === 'プラグ') cat = 'PLUG'; }
     const qn = parseFloat(NFKC(qtyRaw).replace(/,/g, ''));
     const qtyOk = qtyRaw !== '' && isFinite(qn) && /^[0-9.]+$/.test(NFKC(qtyRaw).replace(/,/g, ''));
     const unit = unitRaw ? (UNIT_MAP[NFKC(unitRaw).toUpperCase()] || unitRaw) : defaultUnit(cat);
@@ -3341,7 +3367,7 @@ function buildRows(items){
     if(!desc && !itemName) warn.push('仕様なし');
     if(cat === 'UNKNOWN') warn.push('品目不明');
     if(r.items.some(it => it.src === 'gly') && /\?/.test(size + ' ' + desc)) warn.push('読めない文字あり（「字形の登録・管理」で登録できます）');
-    out.push({ cat, itemName: (cat === 'OTHER' || cat === 'UNKNOWN') ? itemName : (cat === 'BOLT' ? ((TPL.boltNames && TPL.boltNames[bandOf(r.cy)]) || boltName) : ''), size, desc, qty: qtyOk ? qn : null, qtyRaw, unit, unitRaw, y: Math.round(r.cy), warn, off: false });
+    out.push({ cat, itemName: elbowName || ((cat === 'OTHER' || cat === 'UNKNOWN') ? itemName : (cat === 'BOLT' ? ((TPL.boltNames && TPL.boltNames[bandOf(r.cy)]) || boltName) : '')), size, desc, qty: qtyOk ? qn : null, qtyRaw, unit, unitRaw, y: Math.round(r.cy), warn, off: false });
   }
   return out;
 }
@@ -3507,7 +3533,7 @@ function splitMatSpec(text, item){
   let t = String(text || ''), spec = '';
   /* ガスケット・フランジ：規格(JIS10K・150LB)・形式(SOP・WN等)・面形状(RF・FF)・厚さ(t=)が仕様、型番や材料名(V#7596-EEE・SUSF304等)が材質 */
   const rate = [], form = [], face = [];
-  const isGk = /GASKET|ガスケット/i.test(String(item || '')), isFl = /FLANGE|フランジ/i.test(String(item || ''));
+  const isGk = /GASKET|ガスケット/i.test(String(item || '')), isFl = /FLANGE|フランジ|BF加工/i.test(String(item || ''));
   const isVl = /VALVE|バルブ|弁/i.test(String(item || '')) || /^(XV|PSV|PA|PG)$/i.test(String(item || '').trim());
   const mdl = [];   // バルブ：型番(VBS-11C・XV-1038EM等)は仕様へ。「(支給品)」などの注記や材料名は材質に残る
   if(isVl){
@@ -3522,6 +3548,8 @@ function splitMatSpec(text, item){
     t = t.replace(/(?<![A-Za-z0-9])(RF|FF|RTJ)\.?(?![A-Za-z0-9])/gi, (x, k) => { face.push(k.toUpperCase()); return ' '; });
     if(isFl) t = t.replace(/(?<![A-Za-z0-9])(SOP|SOH|WN|SO|BL|PL|TH|LJ)\.?(?![A-Za-z0-9])/gi, (x, k) => { form.push(k.toUpperCase() + (x.indexOf('.') >= 0 ? '.' : '')); return ' '; });
   }
+  let work = '';   // フランジ・BF加工品：「(ボス内径に合わせ 穴あけ加工)」などの加工内容は仕様へ（「(支給品)」などは材質の側に残す）
+  if(isFl) t = t.replace(/[(（]([^()（）]*加工)[)）]?/, (x, k) => { work = '(' + k.trim().replace(/合わせ\s*穴/, '合わせ 穴') + ')'; return ' '; });
   const fin = [];   // ボルト・ナット：仕上げ(ユニクロ・HDZ等)は仕様へ
   if(/BOLT|ボルト|NUT|ナット/i.test(String(item || ''))) t = t.replace(/ユニクロ|HDZ|ドブ(?:メッキ|めっき)?|溶融亜鉛(?:メッキ|めっき)|電気亜鉛(?:メッキ|めっき)|三価クロメート/gi, x => { fin.push(x.toUpperCase()); return ' '; });
   // 形式と面形状は、図面に「.」があれば「SOP.FF」のようにつなぐ（面形状が無いときの「.」は除く）
@@ -3529,11 +3557,13 @@ function splitMatSpec(text, item){
   let ff = formT.join(' ');
   if(face.length) ff = (ff.slice(-1) === '.') ? ff + face.join(' ') : (ff + ' ' + face.join(' ')).trim();
   const gk = [...mdl, ...rate, ...(ff ? [ff] : []), ...fin];
+  if(work) gk.push((gk.pop() || '') + work);
   const conn = [];   // 端部形式（BE・BW・SW）は仕様へ。仕様の並びは「SCH10S BW」「3.2t BE」（図面どおり、Sch・肉厚の後ろに端部形式。全品目共通）
   t = t.replace(/(?<![A-Za-z0-9])(?:B[ \u3000]+[WE]|S[ \u3000]+W)(?![A-Za-z0-9])/gi, x => x.replace(/[ \u3000]+/g, ''));
   t = t.replace(/(SCH\s*\.?\s*\d+S?)(BW|BE)(?![A-Za-z0-9])/gi, '$1 $2');   // 「SCH10SBW」→「SCH10S BW」   // 「B W」→「BW」（文字の間が空いて読まれた場合）
   t = t.replace(/(?<![A-Za-z0-9])(BE|BW|SW)(?![A-Za-z0-9])/gi, (x, k) => { conn.push(k.toUpperCase()); return ' '; });
-  const reSch = /SCH\s*\.?\s*(\d+)(S?)(?![A-Za-z0-9])(?:\s*[×xX]\s*SCH\s*\.?\s*(\d+)(S?)(?![A-Za-z0-9]))?/i;
+  t = t.replace(/(?<![A-Za-z0-9])SCR\s*['’‘`´′]\s*D(?![A-Za-z0-9])/gi, () => { conn.push("SCR'D"); return ' '; });   // ねじ込み（SCR'D）も端部形式として仕様へ
+  const reSch = /SCH\s*\.?\s*(\d+)(S?)(?![A-Za-z0-9])(?:\s*[×xX\/／]\s*(?:SCH\s*\.?\s*|S)(\d+)(S?)(?![A-Za-z0-9]))?/i;
   const m = reSch.exec(t);
   if(m){
     spec = 'SCH' + m[1] + m[2].toUpperCase() + (m[3] ? '×SCH' + m[3] + m[4].toUpperCase() : '');
